@@ -72,7 +72,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | `--generate-password` | `-g` | 关闭 | 生成随机口令，而不是提示输入 |
 | `--password-length <PASSWORD_LENGTH>` | | `20` | 生成的口令长度（字母数字字符） |
-| `--description <DESCRIPTION>` | `-d` | `modify the description` | 存储在输出文件中的描述 |
+| `--description <DESCRIPTION>` | `-d` | ``（空） | 存储在输出文件中的描述 |
 | `--input-file <INPUT_FILE>` | `-i` | 必填 | 文件内容将作为待加密的源数据读取 |
 | `--output-file <OUTPUT_FILE>` | `-o` | 必填 | 输出文件将存储加密数据 |
 | `--verify` | `-v` | 开启 | 退出前验证加密数据 |

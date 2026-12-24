@@ -72,7 +72,7 @@ Encrypt options:
 | --- | --- | --- | --- |
 | `--generate-password` | `-g` | off | Generate a random password instead of prompting |
 | `--password-length <PASSWORD_LENGTH>` | | `20` | Length of the generated password (alphanumeric characters) |
-| `--description <DESCRIPTION>` | `-d` | `modify the description` | Description stored in the output file |
+| `--description <DESCRIPTION>` | `-d` | `` (empty) | Description stored in the output file |
 | `--input-file <INPUT_FILE>` | `-i` | required | File content will be read as the source data to be encrypted |
 | `--output-file <OUTPUT_FILE>` | `-o` | required | Output file will store the encrypted data |
 | `--verify` | `-v` | on | Verify the encrypted data before exit |

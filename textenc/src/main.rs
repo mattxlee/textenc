@@ -11,6 +11,8 @@ use textenclib::prelude::*;
 
 /// Minimum length (in characters) for a password used to encrypt new data.
 const MIN_PASSWORD_LEN: usize = 8;
+/// Maximum accepted `--password-length`: bounds generated-password memory/time.
+const MAX_PASSWORD_LEN: u32 = 1024;
 /// Refuse to load inputs larger than this (whole-file buffering + hex expansion).
 const MAX_INPUT_SIZE: u64 = 256 * 1024 * 1024;
 /// Upper bound on estimated scrypt memory (128 * N * r * p bytes) accepted on decrypt.
@@ -39,7 +41,7 @@ struct Encrypt {
     #[arg(long, default_value_t = 20)]
     password_length: u32,
     /// The description for the output file
-    #[arg(short, long, default_value = "modify the description")]
+    #[arg(short, long, default_value = "")]
     description: String,
     /// The file content will be read as the source data to be encrypted
     #[arg(short, long)]
@@ -76,8 +78,8 @@ fn normalize_password_input(input: &str) -> String {
 }
 
 fn read_password() -> Result<String> {
-    print!("Enter password: ");
-    io::stdout().flush()?;
+    eprint!("Enter password: ");
+    io::stderr().flush()?;
     let input = rpassword::read_password()?;
     Ok(normalize_password_input(&input))
 }
@@ -102,6 +104,46 @@ fn check_input_size(path: &str) -> Result<()> {
         bail!(
             "input file is too large ({len} bytes, limit is {MAX_INPUT_SIZE} bytes); \
              this tool loads the whole file into memory"
+        );
+    }
+    Ok(())
+}
+
+/// Lexically normalized absolute form of `path`, resolving `.`/`..` without
+/// requiring the final component to exist.
+fn normalized_absolute(path: &str) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let p = std::path::Path::new(path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => normalized_absolute(a) == normalized_absolute(b),
+    }
+}
+
+fn ensure_distinct_paths(input_file: &str, output_file: &str) -> Result<()> {
+    if same_path(input_file, output_file) {
+        bail!(
+            "input and output files are the same path ({input_file}); \
+             refusing to overwrite the input in place"
         );
     }
     Ok(())
@@ -165,7 +207,7 @@ fn validate_crypto(crypto: &Crypto) -> Result<()> {
 /// so an interrupted write never truncates a pre-existing output file.
 /// The file is created with 0600 permissions on Unix.
 fn write_atomic(output_file: &str, contents: &[u8]) -> Result<()> {
-    let tmp_path = format!("{output_file}.tmp{}", std::process::id());
+    let tmp_path = format!("{output_file}.tmp{}-{}", std::process::id(), Uuid::new_v4());
     // `mode` only applies when the file is newly created; remove any stale
     // temp file from an earlier run with the same pid first.
     let _ = fs::remove_file(&tmp_path);
@@ -185,10 +227,21 @@ fn write_atomic(output_file: &str, contents: &[u8]) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) => {
             // Windows rename does not overwrite an existing destination.
-            let _ = fs::remove_file(output_file);
+            // Move the destination aside first and restore it if the
+            // replacement rename fails, so the original is never lost.
+            let backup_path = format!("{tmp_path}.bak");
+            let backed_up = fs::rename(output_file, &backup_path).is_ok();
             match fs::rename(&tmp_path, output_file) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    if backed_up {
+                        let _ = fs::remove_file(&backup_path);
+                    }
+                    Ok(())
+                }
                 Err(_) => {
+                    if backed_up {
+                        let _ = fs::rename(&backup_path, output_file);
+                    }
                     let _ = fs::remove_file(&tmp_path);
                     Err(e.into())
                 }
@@ -236,24 +289,20 @@ fn encrypt_data(
     Ok(output)
 }
 
-/// Parse and validate an encrypted file without prompting for a password,
-/// so malformed inputs fail fast.
-fn let_peek_validate(input_file: &str) -> Result<()> {
-    let data = read_limited(input_file)?;
-    let json_str = String::from_utf8(data)?;
-    let output: Output = serde_json::from_str(&json_str)?;
-    validate_crypto(&output.crypto)
-}
-
-/// Read, parse and validate an encrypted file, then decrypt it.
-/// Splitting this from the password prompt makes the decrypt path testable
-/// without a tty.
-fn decrypt_file(input_file: &str, password: &str, output_file: Option<&str>) -> Result<Vec<u8>> {
+/// Read, parse and validate an encrypted file (once), so malformed inputs
+/// fail fast before any password prompt.
+fn parse_and_validate(input_file: &str) -> Result<Output> {
     check_input_size(input_file)?;
     let data = read_limited(input_file)?;
     let json_str = String::from_utf8(data)?;
     let output: Output = serde_json::from_str(&json_str)?;
     validate_crypto(&output.crypto)?;
+    Ok(output)
+}
+
+/// Decrypt an already-parsed encrypted file. Splitting this from the
+/// password prompt makes the decrypt path testable without a tty.
+fn decrypt_parsed(output: &Output, password: &str, output_file: Option<&str>) -> Result<Vec<u8>> {
     let decrypted_data = AESDecrypt::decrypt(password, &output.crypto)?;
     if let Some(output_file) = output_file {
         write_atomic(output_file, &decrypted_data)?;
@@ -264,13 +313,27 @@ fn decrypt_file(input_file: &str, password: &str, output_file: Option<&str>) -> 
     Ok(decrypted_data)
 }
 
+/// Convenience wrapper used by tests: parse+validate, then decrypt.
+#[cfg(test)]
+fn decrypt_file(input_file: &str, password: &str, output_file: Option<&str>) -> Result<Vec<u8>> {
+    let output = parse_and_validate(input_file)?;
+    decrypt_parsed(&output, password, output_file)
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Commands::Encrypt(args) => {
+            ensure_distinct_paths(&args.input_file, &args.output_file)?;
             check_input_size(&args.input_file)?;
             let data = read_limited(&args.input_file)?;
             let password = if args.generate_password {
+                if args.password_length > MAX_PASSWORD_LEN {
+                    bail!(
+                        "--password-length must be at most {MAX_PASSWORD_LEN} (got {})",
+                        args.password_length
+                    );
+                }
                 if (args.password_length as usize) < MIN_PASSWORD_LEN {
                     bail!(
                         "--password-length must be at least {MIN_PASSWORD_LEN} (got {})",
@@ -313,13 +376,14 @@ fn run() -> Result<()> {
             }
         }
         Commands::Decrypt(args) => {
-            // Parse and validate first (fail fast on a bad file), prompting
-            // for the password only afterwards. Decrypt_file re-checks, which
-            // is cheap relative to the scrypt work that follows.
-            check_input_size(&args.input_file)?;
-            let_peek_validate(&args.input_file)?;
+            // Parse and validate once, first (fail fast on a bad file),
+            // then prompt for the password and decrypt the parsed output.
+            if let Some(output_file) = &args.output_file {
+                ensure_distinct_paths(&args.input_file, output_file)?;
+            }
+            let output = parse_and_validate(&args.input_file)?;
             let password = read_password()?;
-            decrypt_file(&args.input_file, &password, args.output_file.as_deref())?;
+            decrypt_parsed(&output, &password, args.output_file.as_deref())?;
         }
     }
     Ok(())
@@ -335,6 +399,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Removes the file on drop, even when a test panics.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn same_path_detects_aliases() {
+        let dir = std::env::temp_dir();
+        let f = dir.join(format!("textenc-same-{}", std::process::id()));
+        let _g = Cleanup(f.clone());
+        fs::write(&f, b"x").unwrap();
+        let s = f.to_str().unwrap();
+        assert!(same_path(s, s));
+        let with_dotdot = dir
+            .join("sub")
+            .join("..")
+            .join(f.file_name().unwrap())
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(same_path(s, &with_dotdot));
+        assert!(ensure_distinct_paths(s, s).is_err());
+        let other = dir.join(format!("textenc-other-{}", std::process::id()));
+        let _g2 = Cleanup(other.clone());
+        fs::write(&other, b"y").unwrap();
+        assert!(ensure_distinct_paths(s, other.to_str().unwrap()).is_ok());
+    }
 
     #[test]
     fn empty_password_rejected() {
@@ -388,6 +483,7 @@ mod tests {
     fn oversized_input_rejected() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("textenc-test-{}", std::process::id()));
+        let _guard = Cleanup(path.clone());
         fs::write(&path, b"x").unwrap();
         // Sparse-truncate to just over the limit without writing real data.
         let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -452,8 +548,8 @@ mod tests {
                 std::env::temp_dir().join(format!("textenc-it-{}-{name}.json", std::process::id()));
             let dec =
                 std::env::temp_dir().join(format!("textenc-it-{}-{name}.out", std::process::id()));
-            let _ = fs::remove_file(&enc);
-            let _ = fs::remove_file(&dec);
+            let _enc_guard = Cleanup(enc.clone());
+            let _dec_guard = Cleanup(dec.clone());
             encrypt_data(
                 "correct horse battery",
                 plaintext,
@@ -477,6 +573,7 @@ mod tests {
             assert!(decrypt_file(enc.to_str().unwrap(), "wrong password!", None).is_err());
             let _ = fs::remove_file(&enc);
             let _ = fs::remove_file(&dec);
+            let (_enc_guard, _dec_guard) = (Cleanup(enc.clone()), Cleanup(dec.clone()));
         }
     }
 
@@ -484,6 +581,7 @@ mod tests {
     fn decrypt_file_rejects_oversized_scrypt_params() {
         let enc = std::env::temp_dir().join(format!("textenc-it-{}.json", std::process::id()));
         let json = r#"{"id":"x","description":"t","crypto":{"kdf":"scrypt","kdfparams":{"dklen":32,"salt":"00","log_n":30,"n":1073741824,"r":16,"p":1},"cipher":"aes-128-ctr","ciphertext":"00","cipherparams":{"iv":"00"},"mac":"00"}}"#;
+        let _guard = Cleanup(enc.clone());
         fs::write(&enc, json).unwrap();
         let res = decrypt_file(enc.to_str().unwrap(), "whatever123", None);
         let _ = fs::remove_file(&enc);
@@ -494,6 +592,7 @@ mod tests {
     fn atomic_write_creates_file_with_content() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("textenc-atomic-{}.out", std::process::id()));
+        let _guard = Cleanup(path.clone());
         let path_str = path.to_str().unwrap();
         write_atomic(path_str, b"hello").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"hello");
