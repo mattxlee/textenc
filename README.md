@@ -1,6 +1,6 @@
 # Text encrypt/decrypt tool
 
-English | [简体中文](README_cn.md)
+English | [简体中文](README_cn.md) | [日本語](README_ja.md) | [한국어](README_ko.md)
 
 `textenc` is a small command-line tool for password-based file encryption. Give it a file and a password, and it produces a text file holding only the encrypted bytes plus the parameters needed to decrypt; give it that file and the same password later, and it restores the original data. It is implemented in Rust, keeps everything (no accounts, no server, no network), and needs nothing beyond the file and the password to work.
 
