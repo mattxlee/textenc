@@ -2,7 +2,25 @@
 
 English | [简体中文](README_cn.md)
 
+`textenc` is a small command-line tool for password-based file encryption. Give it a file and a password, and it produces a text file holding only the encrypted bytes plus the parameters needed to decrypt; give it that file and the same password later, and it restores the original data. It is implemented in Rust, keeps everything (no accounts, no server, no network), and needs nothing beyond the file and the password to work.
+
 **Use case**: you need to store data on a low-trust system -- a cloud drive, a shared disk, a sync folder, or a repository you do not fully control -- but want to keep it confidential there. `textenc` encrypts the data under a password you keep separately, and the result is a plain-text (JSON) file containing only hexadecimal ciphertext and the parameters needed to decrypt it, so it can be stored, copied, backed up or transmitted anywhere text can go. Whoever holds that file still needs the password to recover the plaintext; conversely, if the password is lost, the data is unrecoverable (there is no key escrow or recovery mechanism). This makes the tool suitable for personal backups, archived documents and configuration secrets kept in untrusted storage -- not for sharing data with others, since anyone you give the file and password to can decrypt it.
+
+## Quick start
+
+Encrypt a file (you will be prompted for a password; 8 characters minimum):
+
+```sh
+textenc encrypt --input-file ./hello.txt --output-file ./encrypted.json
+```
+
+Decrypt it later with the same password:
+
+```sh
+textenc decrypt --input-file ./encrypted.json --output-file ./hello2.txt
+```
+
+That is all there is to it. The encrypted file is plain text and only holds the ciphertext, so you can keep it anywhere; without the password nobody can recover the original data. Run `textenc --help` for all options (for example `-g` to generate a random password), and see below for how the encryption works.
 
 This tool encrypts a file with AES-128-CTR and derives the key from a password with scrypt. The cryptographic implementation lives in the external [`textenclib`](https://github.com/mattxlee/textenclib) crate (a git dependency, see `textenc/Cargo.toml`); this repository provides the `textenc` command-line front end.
 
