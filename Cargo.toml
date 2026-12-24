@@ -3,3 +3,8 @@ members = [
     "textenc"
 ]
 resolver = "2"
+
+# scrypt at the production parameters is extremely slow unoptimized;
+# build test binaries with optimization so the test suite stays practical.
+[profile.test]
+opt-level = 2

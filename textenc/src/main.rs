@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::{fs, io};
 
 use anyhow::{bail, Result};
@@ -47,7 +47,7 @@ struct Encrypt {
     /// The output file will store the encrypted data
     #[arg(short, long)]
     output_file: String,
-    /// Verify the encrypted data before exit (use --verify=false to skip)
+    /// Verify the encrypted data before exit (disable with --verify=false; the '=' is required, '-v false' is rejected)
     #[arg(
         short,
         long,
@@ -69,16 +69,22 @@ struct Decrypt {
     output_file: Option<String>,
 }
 
+/// rpassword already strips the trailing newline; only strip a possible
+/// CR/LF pair so passwords ending in spaces are preserved as typed.
+fn normalize_password_input(input: &str) -> String {
+    input.trim_end_matches(['\r', '\n']).to_owned()
+}
+
 fn read_password() -> Result<String> {
     print!("Enter password: ");
     io::stdout().flush()?;
     let input = rpassword::read_password()?;
-    // rpassword already strips the trailing newline; only strip a possible
-    // CR/LF pair so passwords ending in spaces are preserved as typed.
-    Ok(input.trim_end_matches(['\r', '\n']).to_owned())
+    Ok(normalize_password_input(&input))
 }
 
 fn validate_new_password(password: &str) -> Result<()> {
+    // Length is measured in characters (not bytes): 8 multibyte characters
+    // still satisfy this minimum, so length alone is not an entropy check.
     if password.is_empty() {
         bail!("password must not be empty");
     }
@@ -99,6 +105,22 @@ fn check_input_size(path: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Read a file, refusing more than MAX_INPUT_SIZE bytes even if the file
+/// grows between the metadata check and the read (TOCTOU-safe).
+fn read_limited(path: &str) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_INPUT_SIZE + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_INPUT_SIZE {
+        bail!(
+            "input file is too large (limit is {MAX_INPUT_SIZE} bytes); \
+             this tool loads the whole file into memory"
+        );
+    }
+    Ok(data)
 }
 
 /// Reject kdf parameters from the (untrusted) input file that would make
@@ -144,9 +166,12 @@ fn validate_crypto(crypto: &Crypto) -> Result<()> {
 /// The file is created with 0600 permissions on Unix.
 fn write_atomic(output_file: &str, contents: &[u8]) -> Result<()> {
     let tmp_path = format!("{output_file}.tmp{}", std::process::id());
+    // `mode` only applies when the file is newly created; remove any stale
+    // temp file from an earlier run with the same pid first.
+    let _ = fs::remove_file(&tmp_path);
     {
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -154,9 +179,9 @@ fn write_atomic(output_file: &str, contents: &[u8]) -> Result<()> {
         }
         let mut f = opts.open(&tmp_path)?;
         f.write_all(contents)?;
-        f.flush()?;
+        f.sync_all()?;
     }
-    match fs::rename(&tmp_path, output_file) {
+    let renamed: Result<()> = match fs::rename(&tmp_path, output_file) {
         Ok(()) => Ok(()),
         Err(e) => {
             // Windows rename does not overwrite an existing destination.
@@ -169,7 +194,21 @@ fn write_atomic(output_file: &str, contents: &[u8]) -> Result<()> {
                 }
             }
         }
+    };
+    renamed?;
+    // Make the rename itself durable across a power loss.
+    #[cfg(unix)]
+    {
+        let parent = std::path::Path::new(output_file)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -179,12 +218,58 @@ struct Output {
     crypto: Crypto,
 }
 
+/// Encrypt `data` and write the JSON output; returns the output (for its id).
+fn encrypt_data(
+    password: &str,
+    data: &[u8],
+    description: &str,
+    output_file: &str,
+) -> Result<Output> {
+    let encrypt = AESEncrypt::new(32, 16);
+    let output = Output {
+        id: Uuid::new_v4().to_string(),
+        description: description.to_owned(),
+        crypto: encrypt.encrypt(password, data)?,
+    };
+    let out_str = serde_json::to_string_pretty(&output)?;
+    write_atomic(output_file, out_str.as_bytes())?;
+    Ok(output)
+}
+
+/// Parse and validate an encrypted file without prompting for a password,
+/// so malformed inputs fail fast.
+fn let_peek_validate(input_file: &str) -> Result<()> {
+    let data = read_limited(input_file)?;
+    let json_str = String::from_utf8(data)?;
+    let output: Output = serde_json::from_str(&json_str)?;
+    validate_crypto(&output.crypto)
+}
+
+/// Read, parse and validate an encrypted file, then decrypt it.
+/// Splitting this from the password prompt makes the decrypt path testable
+/// without a tty.
+fn decrypt_file(input_file: &str, password: &str, output_file: Option<&str>) -> Result<Vec<u8>> {
+    check_input_size(input_file)?;
+    let data = read_limited(input_file)?;
+    let json_str = String::from_utf8(data)?;
+    let output: Output = serde_json::from_str(&json_str)?;
+    validate_crypto(&output.crypto)?;
+    let decrypted_data = AESDecrypt::decrypt(password, &output.crypto)?;
+    if let Some(output_file) = output_file {
+        write_atomic(output_file, &decrypted_data)?;
+        println!("wrote decrypted data to file {output_file}");
+    } else {
+        println!("Data is decrypted, but no output file is specified. Nothing is written to disk.");
+    }
+    Ok(decrypted_data)
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Commands::Encrypt(args) => {
             check_input_size(&args.input_file)?;
-            let data = fs::read(&args.input_file)?;
+            let data = read_limited(&args.input_file)?;
             let password = if args.generate_password {
                 if (args.password_length as usize) < MIN_PASSWORD_LEN {
                     bail!(
@@ -202,14 +287,7 @@ fn run() -> Result<()> {
                 validate_new_password(&password)?;
                 password
             };
-            let encrypt = AESEncrypt::new(32, 16);
-            let output = Output {
-                id: Uuid::new_v4().to_string(),
-                description: args.description.clone(),
-                crypto: encrypt.encrypt(&password, data.as_slice())?,
-            };
-            let out_str = serde_json::to_string_pretty(&output)?;
-            write_atomic(&args.output_file, out_str.as_bytes())?;
+            let output = encrypt_data(&password, &data, &args.description, &args.output_file)?;
             println!("wrote encrypted data to file {}", args.output_file);
             if args.generate_password {
                 eprintln!(
@@ -235,21 +313,13 @@ fn run() -> Result<()> {
             }
         }
         Commands::Decrypt(args) => {
+            // Parse and validate first (fail fast on a bad file), prompting
+            // for the password only afterwards. Decrypt_file re-checks, which
+            // is cheap relative to the scrypt work that follows.
             check_input_size(&args.input_file)?;
-            let data = fs::read(&args.input_file)?;
-            let json_str = String::from_utf8(data)?;
-            let output: Output = serde_json::from_str(&json_str)?;
-            validate_crypto(&output.crypto)?;
+            let_peek_validate(&args.input_file)?;
             let password = read_password()?;
-            let decrypted_data = AESDecrypt::decrypt(&password, &output.crypto)?;
-            if let Some(output_file) = &args.output_file {
-                write_atomic(output_file, &decrypted_data)?;
-                println!("wrote decrypted data to file {output_file}");
-            } else {
-                println!(
-                    "Data is decrypted, but no output file is specified. Nothing is written to disk."
-                );
-            }
+            decrypt_file(&args.input_file, &password, args.output_file.as_deref())?;
         }
     }
     Ok(())
@@ -324,6 +394,99 @@ mod tests {
         f.set_len(MAX_INPUT_SIZE + 1).unwrap();
         let res = check_input_size(path.to_str().unwrap());
         let _ = fs::remove_file(&path);
+        assert!(res.is_err());
+    }
+
+    fn crypto_with_params(dklen: u64, log_n: u64, r: u64, p: u64) -> Crypto {
+        let n = 1u64 << log_n.min(62);
+        serde_json::from_str(&format!(
+            r#"{{"kdf":"scrypt","kdfparams":{{"dklen":{dklen},"salt":"00","log_n":{log_n},"n":{n},"r":{r},"p":{p}}},"cipher":"aes-128-ctr","ciphertext":"00","cipherparams":{{"iv":"00"}},"mac":"00"}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn validate_crypto_rejects_each_bad_branch() {
+        // dklen bounds
+        assert!(validate_crypto(&crypto_with_params(15, 16, 16, 1)).is_err());
+        assert!(validate_crypto(&crypto_with_params(65, 16, 16, 1)).is_err());
+        assert!(validate_crypto(&crypto_with_params(16, 16, 16, 1)).is_ok());
+        assert!(validate_crypto(&crypto_with_params(64, 16, 16, 1)).is_ok());
+        // log_n bound
+        assert!(validate_crypto(&crypto_with_params(32, 21, 16, 1)).is_err());
+        // r bounds
+        assert!(validate_crypto(&crypto_with_params(32, 16, 0, 1)).is_err());
+        assert!(validate_crypto(&crypto_with_params(32, 16, 33, 1)).is_err());
+        // p bounds
+        assert!(validate_crypto(&crypto_with_params(32, 16, 16, 0)).is_err());
+        assert!(validate_crypto(&crypto_with_params(32, 16, 16, 9)).is_err());
+        // memory bound: log_n=20, r=32, p=8 is within every single bound
+        // but needs 128 * 2^20 * 32 * 8 bytes, far over the cap.
+        assert!(validate_crypto(&crypto_with_params(32, 20, 32, 8)).is_err());
+        // ...while log_n=20, r=1, p=1 (128 MiB) is accepted.
+        assert!(validate_crypto(&crypto_with_params(32, 20, 1, 1)).is_ok());
+    }
+
+    #[test]
+    fn password_length_counts_characters() {
+        // 8 multibyte characters satisfy the minimum (documented behavior).
+        assert!(validate_new_password("密码密码密码密码").is_ok());
+        assert!(validate_new_password("密码密码密码密").is_err());
+    }
+
+    #[test]
+    fn normalize_password_preserves_trailing_spaces() {
+        assert_eq!(normalize_password_input("pw  \n"), "pw  ");
+        assert_eq!(normalize_password_input("pw\r\n"), "pw");
+        assert_eq!(normalize_password_input("p w"), "p w");
+    }
+
+    #[test]
+    fn decrypt_file_roundtrips_text_binary_and_empty() {
+        for (name, plaintext) in [
+            ("text", b"hello textenc\n".as_slice()),
+            ("binary", &[0u8, 1, 2, 255, 254, 0, 10][..]),
+            ("empty", b"" as &[u8]),
+        ] {
+            let enc =
+                std::env::temp_dir().join(format!("textenc-it-{}-{name}.json", std::process::id()));
+            let dec =
+                std::env::temp_dir().join(format!("textenc-it-{}-{name}.out", std::process::id()));
+            let _ = fs::remove_file(&enc);
+            let _ = fs::remove_file(&dec);
+            encrypt_data(
+                "correct horse battery",
+                plaintext,
+                "test",
+                enc.to_str().unwrap(),
+            )
+            .unwrap();
+            // No-output mode: decrypts and returns the plaintext, writes nothing.
+            let got = decrypt_file(enc.to_str().unwrap(), "correct horse battery", None).unwrap();
+            assert_eq!(got, plaintext, "{name}");
+            assert!(!dec.exists());
+            // With an output file: content lands on disk.
+            decrypt_file(
+                enc.to_str().unwrap(),
+                "correct horse battery",
+                Some(dec.to_str().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(fs::read(&dec).unwrap(), plaintext, "{name}");
+            // Wrong password is an error.
+            assert!(decrypt_file(enc.to_str().unwrap(), "wrong password!", None).is_err());
+            let _ = fs::remove_file(&enc);
+            let _ = fs::remove_file(&dec);
+        }
+    }
+
+    #[test]
+    fn decrypt_file_rejects_oversized_scrypt_params() {
+        let enc = std::env::temp_dir().join(format!("textenc-it-{}.json", std::process::id()));
+        let json = r#"{"id":"x","description":"t","crypto":{"kdf":"scrypt","kdfparams":{"dklen":32,"salt":"00","log_n":30,"n":1073741824,"r":16,"p":1},"cipher":"aes-128-ctr","ciphertext":"00","cipherparams":{"iv":"00"},"mac":"00"}}"#;
+        fs::write(&enc, json).unwrap();
+        let res = decrypt_file(enc.to_str().unwrap(), "whatever123", None);
+        let _ = fs::remove_file(&enc);
         assert!(res.is_err());
     }
 

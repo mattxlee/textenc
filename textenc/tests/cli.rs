@@ -64,6 +64,53 @@ fn decrypt_of_malformed_json_fails_cleanly_without_panic() {
 }
 
 #[test]
+fn verify_false_skips_verification_output() {
+    let input = tmp("plain2.txt");
+    let output = tmp("enc2.json");
+    fs::write(&input, b"data").unwrap();
+    let out = Command::new(bin())
+        .args(["encrypt", "-g", "--verify=false"])
+        .arg(format!("--input-file={}", input.display()))
+        .arg(format!("--output-file={}", output.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Verify result"));
+    assert!(output.exists());
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
+}
+
+#[test]
+fn decrypt_rejects_crafted_oversized_scrypt_params_without_prompting() {
+    // Validation runs before the password prompt, so no tty is needed:
+    // a hostile log_n must be rejected with exit 1, not hang/OOM/panic.
+    let input = tmp("evil.json");
+    let output = tmp("evil.out");
+    fs::write(
+        &input,
+        r#"{"id":"x","description":"t","crypto":{"kdf":"scrypt","kdfparams":{"dklen":32,"salt":"00","log_n":30,"n":1073741824,"r":16,"p":1},"cipher":"aes-128-ctr","ciphertext":"00","cipherparams":{"iv":"00"},"mac":"00"}}"#,
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .arg("decrypt")
+        .arg(format!("--input-file={}", input.display()))
+        .arg(format!("--output-file={}", output.display()))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("log_n"), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"));
+    assert!(!output.exists());
+    let _ = fs::remove_file(&input);
+}
+
+#[test]
 fn missing_input_file_fails_cleanly() {
     let out = Command::new(bin())
         .args([

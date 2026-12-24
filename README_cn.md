@@ -89,7 +89,7 @@ textenc encrypt --input-file ./hello.txt --output-file ./encrypted.json -g
 
 **验证**
 
-加密后，程序会立即解密输出数据并与源数据比对，以验证加密的正确性。结果（`Verify result: verified` 或 `Verify result: cannot verify`）会打印到控制台。验证默认开启（`-v` / `--verify`）；如需跳过可使用 `--verify=false`，但强烈建议保持开启。
+加密后，程序会立即解密输出数据并与源数据比对，以验证加密的正确性。结果（`Verify result: verified` 或 `Verify result: cannot verify`）会打印到控制台。验证默认开启（`-v` / `--verify`）；如需跳过可使用 `--verify=false`（注意必须带 `=`，`-v false` 空格形式会被拒绝），但强烈建议保持开启。
 
 ## 解密
 

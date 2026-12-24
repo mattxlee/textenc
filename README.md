@@ -89,7 +89,7 @@ textenc encrypt --input-file ./hello.txt --output-file ./encrypted.json -g
 
 **Verification**
 
-After encryption, the program will immediately decrypt the output data and compare it to the source data to verify the encryption's accuracy. The result (`Verify result: verified` or `Verify result: cannot verify`) will be printed to the console. Verification is enabled by default (`-v` / `--verify`); use `--verify=false` to skip it, though it is highly recommended to keep it enabled.
+After encryption, the program will immediately decrypt the output data and compare it to the source data to verify the encryption's accuracy. The result (`Verify result: verified` or `Verify result: cannot verify`) will be printed to the console. Verification is enabled by default (`-v` / `--verify`); use `--verify=false` (note the `=` is required; `-v false` is rejected) to skip it, though it is highly recommended to keep it enabled.
 
 ## Decrypt
 
