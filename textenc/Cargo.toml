@@ -10,5 +10,5 @@ rand = "0.9.0"
 rpassword = "7.4.0"
 serde = "1.0.219"
 serde_json = "1.0.140"
-textenclib = { git = "https://github.com/mattxlee/textenclib" }
+textenclib = { git = "https://github.com/mattxlee/textenclib", rev = "63f8b44070c7ca5a09d21dcfd8fde3a970c46d0b" }
 uuid = { version = "1.16.0", features = ["v4"] }

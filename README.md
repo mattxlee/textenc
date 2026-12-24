@@ -42,7 +42,7 @@ Because the output file contains everything needed for decryption except the pas
 
 - **Memory-hard, deliberately slow KDF (scrypt)** -- this is the main defence. Every password guess must run scrypt with `N = 65536, r = 16, p = 1`, which needs roughly `128 · N · r · p ≈ 128 MiB` of memory and a few hundred milliseconds of CPU (about 0.3 s per encryption measured on a typical laptop for this tool; decryption costs the same). The large memory footprint is scrypt's key property: it makes massive parallel guessing on GPUs/ASICs impractical because each simultaneous attempt needs its own ~128 MiB, and it caps how many guesses per second one machine can make regardless of CPU count.
 - **Random per-file salt (32 bytes)** -- the salt is stored in the file, but it defeats precomputation: rainbow tables built for one salt are useless against another, the same password yields unrelated keys for different files, and cracking many files costs as much scrypt work per file as cracking one file.
-- **Password entropy is the other half of the defence** -- a KDF only multiplies the cost per guess; it cannot save a guessable password. A generated password (`-g`, default 20 alphanumeric characters) carries about 119 bits of entropy (`log2(62^20)`), which puts exhaustive search far out of reach even with the offline advantage. Conversely, a short or dictionary password remains crackable -- scrypt just makes it slower. There is currently **no password-strength check** when you type a password manually (see the `TODO` in `textenc/src/main.rs:60`), so prefer `-g` or a long, unique passphrase.
+- **Password entropy is the other half of the defence** -- a KDF only multiplies the cost per guess; it cannot save a guessable password. A generated password (`-g`, default 20 alphanumeric characters) carries about 119 bits of entropy (`log2(62^20)`), which puts exhaustive search far out of reach even with the offline advantage. Conversely, a short or dictionary password remains crackable -- scrypt just makes it slower. Encryption enforces only a **minimum password length of 8 characters** (no complexity check), so prefer `-g` or a long, unique passphrase.
 - **Random IV per encryption** -- CTR security collapses if a key/IV pair is ever reused (the XOR of the two ciphertexts then leaks the XOR of the plaintexts). A fresh 128-bit random IV per file makes reuse negligible in practice.
 
 ### Limitations to be aware of
@@ -79,7 +79,7 @@ Encrypt options:
 
 **Password generation**
 
-You can also use the `-g` option to generate a new password. When the encryption is complete, the `uuid` and the generated password will be printed to the console. Make sure to write down the password and keep it safe. Use `--password-length` to change the length of the generated password (default: 20 alphanumeric characters); it has no effect unless `-g` is given.
+You can also use the `-g` option to generate a new password. When the encryption is complete, the `uuid` and the generated password will be printed to the console. Make sure to write down the password and keep it safe. Use `--password-length` to change the length of the generated password (default: 20 alphanumeric characters); it has no effect unless `-g` is given. Passwords shorter than 8 characters are refused when encrypting (this applies to `--password-length` as well as manually entered passwords); decryption imposes no minimum, so files encrypted with shorter passwords in older versions still decrypt. Input files larger than 256 MiB are also refused, because the tool loads the whole file into memory.
 
 Example:
 
@@ -89,7 +89,7 @@ textenc encrypt --input-file ./hello.txt --output-file ./encrypted.json -g
 
 **Verification**
 
-After encryption, the program will immediately decrypt the output data and compare it to the source data to verify the encryption's accuracy. The result (`Verify result: verified` or `Verify result: cannot verify`) will be printed to the console. Verification is enabled by default and the `-v` / `--verify` flag is accepted, but note that there is currently no way to disable it: `--verify=false` is rejected by the command-line parser.
+After encryption, the program will immediately decrypt the output data and compare it to the source data to verify the encryption's accuracy. The result (`Verify result: verified` or `Verify result: cannot verify`) will be printed to the console. Verification is enabled by default (`-v` / `--verify`); use `--verify=false` to skip it, though it is highly recommended to keep it enabled.
 
 ## Decrypt
 
